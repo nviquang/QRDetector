@@ -71,6 +71,11 @@ def make_app_token(secret: str, method: str, path: str, now_ms: int) -> str:
     return hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def _body_preview(body: bytes, limit: int = 300) -> str:
+    text = body.decode("utf-8", errors="replace").replace("\n", " ").strip()
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def _error_text(code: int, body: bytes) -> str:
     try:
         error = json.loads(body.decode("utf-8")).get("error")
@@ -100,14 +105,22 @@ class ReportClient:
                    "X-Api-Key": self._config.api_key}
         if self._authorization is not None:
             headers["Authorization"] = self._authorization
+        item_code = product_item_code(code)
         request = urllib.request.Request(
             self._url, method="POST",
-            data=json.dumps({"productItemCode": product_item_code(code)}, ensure_ascii=False).encode("utf-8"), headers=headers)
+            data=json.dumps({"productItemCode": item_code}, ensure_ascii=False).encode("utf-8"), headers=headers)
+        logger.info("api_request POST %s productItemCode=%s text=%s basic_auth=%s",
+                    self._url, item_code, code, "yes" if self._authorization else "no")
+        started = time.monotonic()
         try:
             with self._opener(request, timeout=self._timeout) as response:
                 body = response.read()
+                status = getattr(response, "status", 200)
         except urllib.error.HTTPError as exc:
-            message = _error_text(exc.code, exc.read() or b"")
+            error_body = exc.read() or b""
+            logger.warning("api_response status=%s ms=%.0f productItemCode=%s body=%s", exc.code,
+                           (time.monotonic() - started) * 1000, item_code, _body_preview(error_body))
+            message = _error_text(exc.code, error_body)
             if exc.code in (408, 429) or exc.code >= 500:
                 raise TransientError(message) from exc
             if exc.code == 403 and message == INVALID_TOKEN:
@@ -118,7 +131,11 @@ class ReportClient:
                            if self._authorization is None else "Sai BASIC_AUTH_USER / BASIC_AUTH_PASSWORD")
             raise PermanentError(message) from exc
         except (urllib.error.URLError, OSError) as exc:      # mất mạng, timeout
+            logger.warning("api_network_error ms=%.0f productItemCode=%s error=%s",
+                           (time.monotonic() - started) * 1000, item_code, getattr(exc, "reason", exc))
             raise TransientError(str(getattr(exc, "reason", exc))) from exc
+        logger.info("api_response status=%s ms=%.0f productItemCode=%s body=%s", status,
+                    (time.monotonic() - started) * 1000, item_code, _body_preview(body))
         try:
             data = json.loads(body.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
@@ -167,10 +184,12 @@ class ScanUploader:
             return False
         with self._lock:
             if self._stopped or not self._enabled:
+                logger.info("upload_skipped text=%s reason=%s", text, "stopped" if self._stopped else "disabled")
                 return False
             now = self._monotonic()
             seen = self._seen.get(text)
             if seen is not None and now - seen < self._ttl:
+                logger.info("upload_skipped text=%s reason=duplicate age=%.1fs", text, now - seen)
                 return False
             self._seen[text] = now                 # giữ chỗ tới khi gửi xong
             while True:
@@ -185,6 +204,7 @@ class ScanUploader:
                     self._seen.pop(old, None)
                     self.dropped_count += 1
                     logger.warning("upload_dropped text=%s (hàng đợi đầy)", old)
+        logger.info("upload_queued text=%s pending=%d", text, self.pending)
         self._notify()
         return True
 
@@ -193,6 +213,8 @@ class ScanUploader:
         with self._lock:
             if self._stopped:
                 return
+            if enabled != self._enabled:
+                logger.info("upload_enabled=%s pending=%d", enabled, self.pending)
             self._enabled = enabled
             if enabled:
                 return

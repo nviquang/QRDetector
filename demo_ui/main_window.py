@@ -8,6 +8,7 @@ Dùng lại form, helper hiển thị và DecodeWorker của ui/; khác app test
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from pathlib import Path
@@ -38,6 +39,8 @@ from .scan_uploader import ReportClient, ScanUploader, api_missing_text, upload_
 from .session_stats import SessionStats, age_text
 from .settings_window import TAB_CONNECTION, TAB_TITLES, SettingsWindow
 from .tray import TrayController
+
+logger = logging.getLogger("solution.demo")
 from .workspace import Workspace
 
 
@@ -154,6 +157,10 @@ class MainWindow(QMainWindow):
             config, self.api_missing = load_api_config()
             if config is not None:
                 uploader = ScanUploader(send=ReportClient(config), on_status=self.upload_status.emit)
+                logger.info("api_config base_url=%s basic_auth=%s upload_enabled=%s", config.base_url,
+                            "yes" if config.basic_user else "no", self.settings.upload_enabled)
+            else:
+                logger.warning("api_missing %s — không gửi mã lên server", ", ".join(self.api_missing))
         self.uploader = uploader
         self.mgr = camera if camera is not None else CameraManager()
         self.pipeline = ImprovePipeline(device=_device_for(self.settings.use_gpu))
